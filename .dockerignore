@@ -1,6 +1,10 @@
 .env
 .git/
 runs/
+plans/
+prompt_history/
+tests/
+evaluation/
 __pycache__/
 *.pyc
 .venv/
