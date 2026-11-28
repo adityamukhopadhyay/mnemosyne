@@ -114,6 +114,50 @@ Retrieval knobs are bounded in `memory.py` and exposed through the permitted
 `MNEMOSYNE_VECTOR_WEIGHT` (6), and `MNEMOSYNE_VECTOR_THRESHOLD` (0.35).
 Privacy, deletion, provenance, trust, and action-policy gates are not tunable.
 See `evaluation/parameter-tuning-2026-11-28.md` for the fixture results and
-their limits. No candidate value was promoted to a default: QA-only trials
-favored vector weight 3, while the paired full run lost action score, and the
-offline/model results varied materially across repeats.
+their limits. No candidate value was promoted to a default. Vector weight 3
+did not improve the one-run paired total; evidence clip 400 did not receive a
+paired action run, so its total-score effect is unknown.
+
+## 13. Remediation and API check (2026-11-28)
+
+The runbook's transaction, deletion-label, compound-clause, top-K policy, and
+ambiguous attendee findings were reproduced with synthetic cases. Fixes keep
+embedding rows inside the caller's transaction; normalize generic forget
+descriptors when a subject remains; preserve independently asserted clauses;
+load trusted contact restrictions outside ranked/clipped evidence and keep
+them out of planner prompts; and fail closed when a short attendee name maps
+to multiple live contacts. Non-finite float tuning values now fall back to the
+configured default. Small model-generated predicate variants are normalized
+only when the asserted value and source clause still support the claim.
+
+The supplied `sonnet suggestions/` artifacts were reviewed against the live
+code. Their transaction and tuning test ideas were useful; the full proposed
+`memory.py` was not adopted because it would replace current policy isolation,
+trust/time filtering, and other validated changes. Selected suggestions were
+adapted into synthetic regressions with database environment cleanup.
+
+Action gate refusals now use short reason-specific explanations while keeping
+the same deterministic rejection. Cancellation wording says cancellation
+evidence may match and asks for clarification; it no longer asserts the named
+event was cancelled without sufficient identification. A mocked-world
+DeepSeek Flash action smoke resolved a contact, proposed a send, and verified
+the captured mock write/readback. No external message was sent. This is a
+single happy-path smoke, not an action benchmark; low action success remains
+unresolved and policy gates were not loosened.
+
+Local API smoke used only the configured OpenRouter endpoint and the required
+`deepseek/deepseek-v4.1-flash` model. Before the compiler prompt/grounding fix,
+the model's descriptive predicate caused a direct preference assertion to be
+stored only as evidence (zero atomic facts), though answer generation returned
+the right value. After the prompt guidance and narrow predicate-family
+normalization, the same synthetic message created one preference fact and the
+answer named green tea. This is a single small smoke case, not a benchmark.
+No live action was issued.
+
+Final local checks for this remediation: 172 unit tests pass, eight isolated
+mutations (transaction, forget selector, compound split, attendee ambiguity,
+policy-state handoff, finite config, predicate normalization, refusal wording) are detected,
+Docker image build and `/health` smoke pass, and the official submission
+checker reports OK. Model-backed ingestion/answer/action checks used the
+approved DeepSeek Flash model only; the runtime model check is a small smoke,
+not comprehensive correctness evidence.

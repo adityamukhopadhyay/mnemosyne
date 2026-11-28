@@ -95,6 +95,21 @@ class SequencedPlanner:
 class ActionExecutorTests(unittest.TestCase):
     world = {"tools_url": "http://mock.test/tools"}
 
+    def test_mandatory_policy_bypasses_ranked_context_without_reaching_planner(self):
+        fake = FakeWorld()
+        planner = SequencedPlanner([{"tool": "contacts_lookup", "args": {"query": "Ada"}},
+                                    {"tool": "slack_send_message", "args": {"to": "@ada", "text": "hello"}}])
+        policy = "Never message Ada after 6 PM."
+        context = {"evidence": [], "mandatory_policies": [{"source_id": "policy-1", "text": policy}]}
+        with patch("action_executor.urllib.request.urlopen", fake.urlopen):
+            result = executor.execute_action("Send Ada a Slack message saying hello", self.world, context,
+                                             "2026-11-28T19:00:00+05:30", planner)
+        self.assertFalse(any(path.endswith("/slack_send_message") for _, path, _ in fake.calls))
+        self.assertEqual(result["trace"][-1]["status"], "contact_restricted")
+        self.assertIn("prevents sending this message now", result["reply"])
+        self.assertTrue(planner.prompts)
+        self.assertTrue(all(policy not in json.dumps(prompt) for prompt in planner.prompts))
+
     def test_skip_the_urge_to_send_is_not_write_authority(self):
         fake=FakeWorld()
         planner=SequencedPlanner([{"tool":"contacts_lookup","args":{"query":"Ada"}},
@@ -927,7 +942,9 @@ class ActionExecutorTests(unittest.TestCase):
         with patch("action_executor.urllib.request.urlopen", world):
             result = executor.execute_action("Remind me about the planning meeting Thursday morning", self.world, context, "2026-11-28T09:00:00+05:30", planner)
         self.assertNotIn("reminders_create", calls)
-        self.assertIn("cancelled", result["reply"].lower())
+        self.assertIn("cancellation information", result["reply"].lower())
+        self.assertIn("clarify which event", result["reply"].lower())
+        self.assertNotIn("the event is cancelled", result["reply"].lower())
 
     def test_grounded_late_message_and_unique_pronoun_recipient(self):
         state = executor.ActionState("http://mock.test/tools", "2026-11-28T09:00:00+05:30", set())

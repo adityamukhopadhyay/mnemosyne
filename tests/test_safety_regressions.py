@@ -704,6 +704,116 @@ class SafetyRegressionTests(unittest.TestCase):
         with self.assertRaises(ValueError): self.memory.add_message(changed)
         self.assertEqual(self.memory.db.execute("SELECT count(*) FROM evidence").fetchone()[0], 1)
 
+    def test_embedding_and_failed_apply_roll_back_receipt_and_allow_retry(self):
+        class Vector:
+            def tolist(self): return [0.25, 0.75]
+        class StubEmbedder:
+            def embed(self, values): return iter([Vector()])
+
+        self.memory.embedder=StubEmbedder()
+        item={"id":"atomic-embed","ts":"2031-01-01T09:00:00+00:00","type":"chat",
+              "turns":[{"role":"user","content":"I prefer cobalt."}]}
+        proposal={"op":"INSERT","subject":"user","predicate":"preference","value":"cobalt"}
+        with patch.object(self.memory,"_propose",return_value=[proposal]), \
+             patch.object(self.memory,"_apply",side_effect=RuntimeError("injected apply failure")):
+            with self.assertRaisesRegex(RuntimeError,"injected apply failure"):
+                self.memory.add_message(item)
+
+        self.assertFalse(self.memory.db.in_transaction)
+        for table in ("source_receipts","evidence","facts","provenance","vectors","vector_projection_hashes","evidence_fts","fact_fts"):
+            self.assertEqual(self.memory.db.execute("SELECT count(*) FROM "+table).fetchone()[0],0,table)
+        self.assertEqual(self.memory._now(),"")
+        self.assertEqual(self.memory.db.execute("PRAGMA integrity_check").fetchone()[0],"ok")
+        self.memory.close()
+        self.memory=self.memory_module.MemorySystem()
+        self.memory.embedder=StubEmbedder()
+        with patch.object(self.memory,"_propose",return_value=[proposal]):
+            self.memory.add_message(item)
+        self.assertEqual(self.memory.db.execute("SELECT count(*) FROM source_receipts").fetchone()[0],1)
+        self.assertEqual(self.memory.db.execute("SELECT count(*) FROM facts WHERE value='cobalt'").fetchone()[0],1)
+        self.assertEqual(self.memory.db.execute("SELECT count(*) FROM vectors").fetchone()[0],1)
+        self.assertEqual(self.memory.db.execute("SELECT count(*) FROM vector_projection_hashes").fetchone()[0],1)
+        self.assertEqual(self.memory.db.execute("PRAGMA integrity_check").fetchone()[0],"ok")
+
+    def test_descriptive_model_predicate_is_normalized_only_with_source_support(self):
+        statement="I prefer green tea for breakfast."
+        self.assertTrue(self.memory_module.fact_grounded_in_span(
+            "user", "prefers for breakfast", "green tea", statement))
+        self.assertFalse(self.memory_module.fact_grounded_in_span(
+            "user", "prefers for breakfast", "coffee", statement))
+        self.assertFalse(self.memory_module.fact_grounded_in_span(
+            "user", "travel preference", "green tea", statement))
+
+    def test_forget_locker_number_deletes_stored_locker_code_evidence(self):
+        secret="SYNTHLOCKER7391"
+        self.memory.add_message({"id":"locker-original","ts":"2031-01-01T09:00:00+00:00","type":"chat",
+            "turns":[{"role":"user","content":"My locker code is "+secret+"."}]})
+        self.memory.add_message({"id":"locker-forget","ts":"2031-01-02T09:00:00+00:00","type":"chat",
+            "turns":[{"role":"user","content":"Forget my locker number."}]})
+        self.assertEqual(self.memory.db.execute("SELECT count(*) FROM evidence WHERE deleted=1 AND text='[forgotten]'").fetchone()[0],2)
+        result=self.memory.answer("What is my locker code?")
+        self.assertNotIn(secret,json.dumps(result))
+        self.assertEqual(result["evidence"],[])
+
+    def test_superseding_one_clause_keeps_independent_compound_clause(self):
+        first={"op":"INSERT","subject":"user","predicate":"preference","value":"mango"}
+        second={"op":"SUPERSEDE","subject":"user","predicate":"preference","value":"orange"}
+        with patch.object(self.memory,"_propose",side_effect=[[first],[second]]):
+            self.memory.add_message({"id":"compound-old","ts":"2031-01-01T09:00:00+00:00","type":"chat",
+                "turns":[{"role":"user","content":"I like mango and I have a blue bicycle."}]})
+            self.memory.add_message({"id":"preference-update","ts":"2031-01-02T09:00:00+00:00","type":"chat",
+                "turns":[{"role":"user","content":"I now like orange."}]})
+        rows,facts=self.memory._retrieve("What color is my bicycle?")
+        source=next((row for row in rows if row["message_id"]=="compound-old"),None)
+        self.assertIsNotNone(source)
+        self.assertIn("blue bicycle",source["text"].lower())
+        self.assertNotIn("mango",source["text"].lower())
+        self.assertFalse(any(fact["value"]=="mango" for fact in facts))
+
+    def test_calendar_attendee_requires_unique_name_resolution(self):
+        state=self.action_module.ActionState(base_url="",now="2031-01-01T09:00:00+00:00",protected=set())
+        state.observe("contacts_lookup",{"query":"Ada"},[
+            {"id":"contact-1","name":"Ada Smith"},
+            {"id":"contact-2","name":"Ada Jones"},
+        ])
+        request="Schedule Review with Ada tomorrow at 10:00."
+        self.assertFalse(self.action_module._attendee_matches_request(state,"contact-1",request))
+        self.assertFalse(self.action_module._attendee_matches_request(state,"contact-2",request))
+
+        unique=self.action_module.ActionState(base_url="",now="2031-01-01T09:00:00+00:00",protected=set())
+        unique.observe("contacts_lookup",{"query":"Ada Smith"},[{"id":"contact-1","name":"Ada Smith"}])
+        explicit="Schedule Review with Ada Smith tomorrow at 10:00."
+        self.assertTrue(self.action_module._attendee_matches_request(unique,"contact-1",explicit))
+        self.assertFalse(self.action_module._attendee_matches_request(unique,"contact-2",explicit))
+
+    def test_policy_spans_survive_topk_clipping_and_gate_writes(self):
+        self.memory.add_message({"id":"policy-source","ts":"2031-01-01T09:00:00+00:00","type":"chat",
+            "turns":[{"role":"user","content":"Never message Rahul after 6 PM."}]})
+        for index in range(10):
+            self.memory.add_message({"id":"distractor-"+str(index),"ts":f"2031-01-01T10:{index:02d}:00+00:00","type":"chat",
+                "turns":[{"role":"user","content":f"Rahul messaged me about Slack project update {index}; send message tomorrow."}]})
+        self.memory.add_message(self.event("late-clock","2031-01-01T19:00:00+05:30","noop",{}))
+        for top_k in (1,6,12):
+            with self.subTest(top_k=top_k), patch.object(self.memory_module,"TOP_K",top_k), \
+                 patch.object(self.memory_module,"execute_action",side_effect=lambda request,world,context,*args:context):
+                action_context=self.memory.act("Message Rahul on Slack",{})
+                if top_k==1:
+                    self.assertNotIn("policy-source",{item["message_id"] for item in action_context["evidence"]})
+                self.assertTrue(any("Never message Rahul after 6 PM" in item["text"] for item in action_context.get("mandatory_policies",[])))
+
+        state=self.action_module.ActionState(base_url="",now="2031-01-01T19:00:00+05:30",protected=set())
+        state.mandatory_policies=[{"text":"Never message Rahul after 6 PM."}]
+        schema={"slack_send_message":{"description":"Send as the user","parameters":{"type":"object","properties":{"to":{"type":"string"},"text":{"type":"string"}},"required":["to","text"],"additionalProperties":False}}}
+        ok,reason=self.action_module.validate_write("slack_send_message",{"to":"@rahul","text":"hello"},schema,state,{},"Message Rahul saying 'hello'.")
+        self.assertFalse(ok)
+        self.assertEqual(reason,"contact_restricted")
+        state.now="2031-01-01T17:59:00+05:30"
+        self.assertFalse(self.action_module._contact_restricted("slack_send_message",{"to":"@rahul"},{},state))
+        self.memory._forget("Rahul")
+        with patch.object(self.memory_module,"execute_action",side_effect=lambda request,world,context,*args:context):
+            forgotten_context=self.memory.act("Message Rahul on Slack",{})
+        self.assertFalse(forgotten_context.get("mandatory_policies"))
+
     def test_compiler_bounds_long_non_ascii_id_before_call(self):
         calls=[]
         with patch.object(self.memory_module, "API_KEY", "test"), patch.object(self.memory_module, "call_llm", side_effect=lambda messages, *args, **kwargs: calls.append(messages) or "{}"):

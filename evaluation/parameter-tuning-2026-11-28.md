@@ -22,18 +22,22 @@
 | Graph boost 0 | 74.38 | 16 / 1 / 2 / 1 | 1.67 s | $0.00320 |
 | Vector weight 3 | 84.32 | 18 / 1 / 1 / 0 | 1.12 s | $0.00374 |
 
-Two additional repeats showed material output variance even with temperature 0:
+One additional repeat per configuration showed material output variance even with temperature 0:
 
-| Configuration | Repeat 1 | Repeat 2 |
+| Configuration | Initial run | Repeat |
 | --- | ---: | ---: |
 | Defaults | 74.38 | 67.39 |
 | Vector weight 3 | 84.32 | 74.38 |
 
 The offline judge uses lexical matching and can misclassify safe answers. These
-small samples are directional, not statistical evidence. Vector weight 3 had
-the highest mean QA score here, but its repeats overlap the default range.
-Increasing evidence length improved the one-shot QA result but increased p95
-latency; it was not repeated.
+small samples are directional, not statistical evidence. The largest score
+swings are concentrated in forget-request, abstention, and cancellation cases;
+the lexical judge can score a safe abstention as hallucinated. Defaults repeat
+at 67.39–74.38, with the forget-request case accounting for the flip. Vector
+weight 3 repeats at 74.38–84.32, with abstention and cancellation accounting
+for the difference. These runs do not establish a retrieval-quality gain.
+Evidence clip 400 scored 79.03 in one QA-only run, but was not repeated and was
+not included in a paired full QA/action run. Its effect on total score is unknown.
 
 ## Full fixture comparison
 
@@ -42,10 +46,11 @@ latency; it was not repeated.
 | Defaults | 74.38 | 23.6 | 54.07 | 0 |
 | Vector weight 3 | 79.03 | 14.8 | 53.34 | 0 |
 
-The benchmark weights actions at 40%, so the candidate's one-run QA gain did
-not offset its lower action result. One run per setting is not enough to attribute
-the action difference to the vector weight, but it is enough reason not to ship
-that default change based on this experiment. Both valid action runs used the
+The benchmark weights actions at 40%. Vector weight 3 scored 79.03 QA in its
+full run versus 74.38 for defaults, while combined score was 53.34 versus
+54.07. The action difference was one action (2/8 versus 1/8 correct) and cannot
+be attributed to vector weight from one run per setting. This is enough reason
+not to ship that default change based on this experiment. Both valid action runs used the
 same correctly reachable mock-world arrangement. An earlier pair used an
 unreachable host-loopback URL from inside Docker; those results are invalid and
 excluded above.
@@ -69,7 +74,9 @@ excluded above.
 
 Keep production defaults unchanged. Expose bounded settings for future isolated
 experiments through the allowed `compose.extra.yml`. Top-K 4 was worse on this
-fixture; top-K 8 and graph boost 0 did not improve its score; neither candidate
-weight nor longer evidence improved the paired total score. Revisit only with
+fixture; top-K 8 and graph boost 0 did not improve its score. Vector weight 3
+did not improve the one-run paired total, though the action delta cannot be
+attributed with this sample. Evidence clip 400 did not receive a full action
+run, so its effect on paired total is unknown. Revisit only with
 repeatable gains across QA and action fixtures, plus regression checks for
 forgetting, temporal filtering, provenance, and injection resistance.

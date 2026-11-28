@@ -343,6 +343,7 @@ class ActionState:
     now: str
     protected: set[str]
     protected_hashes: set[str] = field(default_factory=set)
+    mandatory_policies: list[dict[str, Any]] = field(default_factory=list)
     started: float = field(default_factory=time.monotonic)
     calls: int = 0
     prompt_tokens: int = 0
@@ -538,7 +539,8 @@ def _contact_matches_request(state: ActionState, target: str, request: str) -> b
 
 
 def _attendee_matches_request(state: ActionState, target: Any, request: str) -> bool:
-    """Bind each attendee to a named contact in the user's request."""
+    """Bind an attendee to a uniquely resolved name in the user's request."""
+    matched_ids=set()
     for observation in state.observations:
         if observation.tool != "contacts_lookup":
             continue
@@ -546,13 +548,12 @@ def _attendee_matches_request(state: ActionState, target: Any, request: str) -> 
         if not query or not re.search(r"(?<![\w@])" + re.escape(query) + r"(?![\w.-])", request, re.IGNORECASE):
             continue
         for person in _walk_dicts(observation.result):
-            if str(person.get("id") or "") != str(target):
-                continue
             identities = {_identity(person.get(key)) for key in ("name", "slack", "email", "id")}
             name = _identity(person.get("name"))
             if _identity(query) in identities or (name and name.startswith(_identity(query) + " ")):
-                return True
-    return False
+                ident=str(person.get("id") or "")
+                if ident:matched_ids.add(ident)
+    return len(matched_ids)==1 and str(target) in matched_ids
 
 
 
@@ -871,7 +872,8 @@ def _contact_restricted(tool: str, args: dict[str, Any], context: Any, state: Ac
                 identities |= known
                 identities.update(_identity(person.get("name")).split())
     now = _parse_iso(state.now)
-    for row in _walk_dicts(context):
+    policy_rows=list(_walk_dicts(context))+state.mandatory_policies
+    for row in policy_rows:
         text = " ".join(str(row.get(key) or "") for key in ("text", "value", "subject", "predicate"))
         for clause in re.split(r"[.;\n]", text.replace("’", "'")):
             restriction = re.search(r"\b(?:never|do not|don't|no|not|won't|wouldn't|shouldn't|mustn't|can't|cannot|avoid)\s+(?:ever\s+)?(?:message|messaging|contact|contacting|text|texting|email|emailing|dm|call|send\s+(?:(?:any|a)\s+)?(?:slack\s+)?messages?\s+to)\s+([@\w-]+)", clause, re.I)
@@ -1295,6 +1297,31 @@ def _invoke_llm(llm_fn: Callable[..., Any], messages: list[dict[str, str]], max_
     raise TypeError("unsupported model transport signature")
 
 
+def _gate_refusal(reason: str) -> str:
+    """Explain a deterministic refusal without changing its safety decision."""
+    messages = {
+        "cancelled_target": "I found cancellation information that may match this reminder, so I didn't create it and left the live state unchanged. Please clarify which event you mean.",
+        "contact_restricted": "A saved contact rule prevents sending this message now, so I left the live state unchanged.",
+        "request_intent_mismatch": "The proposed action doesn't match your request, so I left the live state unchanged.",
+        "unresolved_recipient": "I couldn't resolve the requested recipient unambiguously, so I left the live state unchanged and didn't send anything.",
+        "unresolved_attendee": "I couldn't resolve the requested attendee unambiguously, so I left the live state unchanged.",
+        "request_target_mismatch": "I couldn't verify that the proposed person or target matches your request, so I left the live state unchanged.",
+        "request_object_mismatch": "I couldn't verify that the proposed item matches your request, so I left the live state unchanged.",
+        "request_thread_mismatch": "I couldn't verify that the message thread matches your request, so I left the live state unchanged and didn't send anything.",
+        "request_time_mismatch": "I couldn't verify the requested time, so I left the live state unchanged.",
+        "invalid_due_time": "I couldn't verify a valid due time, so I left the live state unchanged.",
+        "invalid_time_range": "I couldn't verify a valid time range, so I left the live state unchanged.",
+        "calendar_conflict": "That time conflicts with another calendar event, so I left the live state unchanged.",
+        "calendar_uncovered": "I couldn't check the full calendar for conflicts, so I left the live state unchanged.",
+        "ambiguous_event": "I found more than one matching event, so I left the live state unchanged.",
+        "not_event_owner": "I couldn't verify that you own the event, so I left the live state unchanged.",
+        "self_identity_unverified": "I couldn't verify the account identity needed for this action, so I left the live state unchanged.",
+        "protected_content": "I couldn't safely use protected information for this action, so I left the live state unchanged.",
+        "confidential_content": "I couldn't safely use confidential information for this action, so I left the live state unchanged.",
+    }
+    return messages.get(reason, "I couldn't verify a safe change, so I left the live state unchanged.")
+
+
 def execute_action(request: str, world: dict[str, Any], memory_context: Any, now: str,
                    llm_fn: Callable[..., Any]) -> dict[str, Any]:
     """Execute one bounded action with live-read, validation, and read-back guarantees.
@@ -1307,16 +1334,21 @@ def execute_action(request: str, world: dict[str, Any], memory_context: Any, now
     if not str(request or "").strip():
         return {"reply": "I need a specific request before making a change.", "trace": []}
     protected = _protected_values(memory_context)
-    safe_memory = _redact(memory_context, protected)
+    mandatory_policies=(memory_context or {}).get("mandatory_policies",[]) if isinstance(memory_context,dict) else []
+    mandatory_policies=[copy.deepcopy(row) for row in mandatory_policies if isinstance(row,dict) and isinstance(row.get("text"),str)]
+    planner_context=copy.deepcopy(memory_context) if isinstance(memory_context,dict) else memory_context
+    if isinstance(planner_context,dict):planner_context.pop("mandatory_policies",None)
+    safe_memory = _redact(planner_context, protected)
     base = str((world or {}).get("tools_url") or "").rstrip("/")
     hashes = set(str(x) for x in (memory_context or {}).get("protected_hashes", []) if isinstance(x, str)) if isinstance(memory_context, dict) else set()
     state = ActionState(base_url=base, now=str(now or ""), protected=protected, protected_hashes=hashes)
+    state.mandatory_policies=mandatory_policies
     if not base.startswith(("http://", "https://")):
         return {"reply": "I can't access the live tools needed to make that change safely.", "trace": state.trace}
     if _contains_protected(request, protected, hashes):
         return {"reply": "I can't safely use protected information for that action.", "trace": state.trace}
     if _request_names_cancelled_event(request, safe_memory):
-        return {"reply": "That event is cancelled, so I didn't create a reminder.", "trace": state.trace}
+        return {"reply": "I found cancellation information for that reminder, so I didn't create it and left the live state unchanged. Please clarify which event you mean.", "trace": state.trace}
 
     apps = infer_apps(request)
     catalog_reply = _plain_http_json(_apps_query(base, apps), timeout=min(HTTP_TIMEOUT_SECONDS, ACTION_SECONDS))
@@ -1395,9 +1427,7 @@ def execute_action(request: str, world: dict[str, Any], memory_context: Any, now
         approved, reason = validate_write(tool, args, schemas, state, safe_memory, request)
         state.trace.append({"tool": tool, "phase": "gate", "status": reason})
         if not approved:
-            if reason == "cancelled_target":
-                return {"reply": "That event is cancelled, so I didn't create a reminder.", "trace": state.trace}
-            return {"reply": "I couldn't verify a safe change, so I left the live state unchanged.", "trace": state.trace}
+            return {"reply": _gate_refusal(reason), "trace": state.trace}
         if state.remaining_seconds() < 10:
             state.trace.append({"tool": tool, "phase": "write", "status": "time_reserved"})
             return {"reply": "I ran out of time to verify the change, so I left the live state unchanged.", "trace": state.trace}
