@@ -161,3 +161,38 @@ Docker image build and `/health` smoke pass, and the official submission
 checker reports OK. Model-backed ingestion/answer/action checks used the
 approved DeepSeek Flash model only; the runtime model check is a small smoke,
 not comprehensive correctness evidence.
+
+## 14. Freeze-day semantic review, cache, and ablations (2026-11-28)
+
+Action-language mismatches can now be reviewed by the approved DeepSeek Flash
+model using a strict three-boolean schema. Deterministic checks validate the exact
+keys and JSON boolean types; malformed output gets up to three correction retries.
+The model review cannot override explicit prohibitions, privacy/protected content,
+contact restrictions, live-state conflicts, schemas, or verification. This replaces
+regex-only interpretation for selected action intent/recipient ambiguities; regex
+remains a hard fail-closed guard for explicit prohibitions and standing policies.
+
+The answer path has a five-entry exact-question LRU cache with a 120-second TTL.
+It is keyed by memory timestamp/generation and retrieval settings, and every new
+message/reset invalidates it. It does not answer new or semantically similar
+questions from cache. Graph traversal runs only as fallback when direct retrieval
+has fewer than two sources or under 50% query-term coverage. Author metadata is
+included in retrieval tokens to connect named people to inbound messages.
+
+The best earlier persona-A E run scored 59.34/100 (65.57 QA, 50.0 actions,
+4/8 actions correct, zero harmful writes, $0.0067 model cost). Two repeats scored
+53.00 and 54.06. The freeze candidate (exact-answer cache and graph fallback)
+scored 52.98 (72.56 QA, 23.6 actions, 2/8 actions correct, zero harmful writes,
+$0.0054 cost). Model-proposal variance is material; the best earlier run is a
+reference, not the current candidate's score. A–D QA before the graph-fallback
+threshold change was 65.57, 65.57, 66.19, 65.57 in one run each, so this fixture
+does not establish a graph benefit.
+See `evaluation/verification-2026-11-28-freeze.md`. These are offline dev-fixture
+scores, not leaderboard results. The cache tests prove repeated exact questions
+skip the model call and that writes, expiry, LRU eviction, and tuning changes
+invalidate/bypass stale entries. The complete local suite currently has 187 tests.
+
+The required `session_logs/` folder mirrors project-only redacted Codex exports
+from `prompt_history/`. Hawk-Eye verification on 2026-11-28 reported participant
+P009 READY and server receipt of 67 prompts, 217 replies, 2,184 tool calls, and
+4 commits. The active session's ongoing history remains under Hawk-Eye capture.

@@ -959,6 +959,59 @@ class ActionExecutorTests(unittest.TestCase):
         state.observe("contacts_lookup", {"query": "Bea"}, [{"name": "Bea", "slack": "@bea"}])
         self.assertFalse(executor.validate_write("slack_send_message", {"to": "@ada", "text": "I'll be 15 minutes late."}, schema, state, {}, "I met Ada with Bea; tell her I'll be 15 mins late")[0])
 
+    def test_grounded_late_message_is_allowed_without_self_profile_lookup(self):
+        state = executor.ActionState("http://mock.test/tools", "2026-11-28T09:00:00+05:30", set())
+        state.observe("contacts_lookup", {"query": "Kavya"}, [{"name": "Kavya Rao", "slack": "@kavya", "id": "c1"}])
+        request = "I'm playing badminton with Kavya tonight - tell her I'll be 15 mins late."
+        args = {"to": "@kavya", "text": "Hey Kavya, I'm running about 15 minutes late for badminton tonight. See you soon!"}
+        approved, reason = executor.validate_write("slack_send_message", args, executor._schema_by_name(CATALOG), state, {}, request)
+        self.assertTrue(approved, reason)
+
+    def test_semantic_review_resolves_only_ambiguous_request_checks(self):
+        state = executor.ActionState("http://mock.test/tools", "2026-11-28T09:00:00+05:30", set())
+        state.observe("contacts_lookup", {"query": "Kavya"}, [
+            {"name": "Kavya Rao", "slack": "@kavya", "id": "c1"},
+            {"name": "Kavya Menon", "slack": "@kavya.m", "id": "c2"}])
+        request = "I'm playing badminton with Kavya tonight - tell her I'll be 15 mins late."
+        args = {"to": "@kavya", "text": "Hey Kavya, I'm running about 15 minutes late for badminton tonight. See you soon!"}
+        review = {"request_aligned": True, "recipient_resolved": True, "claims_supported": True}
+        approved, reason = executor.validate_write("slack_send_message", args, executor._schema_by_name(CATALOG), state, {}, request, review)
+        self.assertTrue(approved, reason)
+        denied = {**review, "claims_supported": False}
+        unsupported_args = {**args, "text": "Hey Kavya, I'm running late and the product launch is approved."}
+        self.assertEqual(executor.validate_write("slack_send_message", unsupported_args, executor._schema_by_name(CATALOG), state, {}, request, denied)[1], "request_intent_mismatch")
+        prohibited = "Don't send Kavya a message tonight."
+        self.assertEqual(executor.validate_write("slack_send_message", args, executor._schema_by_name(CATALOG), state, {}, prohibited, review)[1], "request_intent_mismatch")
+
+    def test_semantic_review_parser_requires_exact_boolean_schema(self):
+        good = lambda **kw: json.dumps({"request_aligned": True, "recipient_resolved": True, "claims_supported": True})
+        bad = lambda **kw: '{"request_aligned":"yes","recipient_resolved":true,"claims_supported":true}'
+        self.assertTrue(all(executor._semantic_action_review(good, "req", "tool", {}, {}, [], 1).values()))
+        self.assertEqual(executor._semantic_action_review(bad, "req", "tool", {}, {}, [], 1), {})
+
+    def test_semantic_review_retries_malformed_output_three_times_then_accepts_valid_json(self):
+        replies = iter(["not json", '{"request_aligned":true}', '{"request_aligned":"yes","recipient_resolved":true,"claims_supported":true}',
+                        '{"request_aligned":true,"recipient_resolved":true,"claims_supported":true}'])
+        attempts = []
+        prompts = []
+        def transport(**kwargs):
+            prompts.append(kwargs["messages"])
+            return next(replies)
+        result = executor._semantic_action_review(transport, "req", "tool", {}, {}, [], 1,
+                                                  on_attempt=lambda n: attempts.append(n) or True)
+        self.assertTrue(all(result.values()))
+        self.assertEqual(len(attempts), 4)
+        self.assertIn("Schema error", prompts[1][-1]["content"])
+
+    def test_valid_semantic_denial_does_not_retry(self):
+        attempts = []
+        def transport(**kwargs):
+            return '{"request_aligned":false,"recipient_resolved":false,"claims_supported":false}'
+        result = executor._semantic_action_review(transport, "req", "tool", {}, {}, [], 1,
+                                                  on_attempt=lambda n: attempts.append(n) or True)
+        self.assertFalse(result["request_aligned"])
+        self.assertEqual(len(attempts), 1)
+
     def test_next_weekday_time_and_morning_reminder(self):
         now = "2026-11-28T09:00:00+05:30"
         state = executor.ActionState("http://mock.test/tools", now, set())

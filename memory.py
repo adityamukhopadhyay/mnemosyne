@@ -1,7 +1,7 @@
 """Mnemosyne: transactional temporal memory with LLM proposals and SQLite guards."""
 from __future__ import annotations
-import hashlib, json, math, os, re, sqlite3, threading, urllib.error, urllib.parse, urllib.request
-from collections import defaultdict
+import copy, hashlib, json, math, os, re, sqlite3, threading, time, urllib.error, urllib.parse, urllib.request
+from collections import OrderedDict, defaultdict
 from datetime import datetime, timezone
 from action_executor import execute_action
 
@@ -26,6 +26,8 @@ EVIDENCE_CHARS=tuning_int("MNEMOSYNE_EVIDENCE_CHARS",250,80,600)
 GRAPH_BOOST=tuning_int("MNEMOSYNE_GRAPH_BOOST",1,0,3)
 VECTOR_WEIGHT=tuning_int("MNEMOSYNE_VECTOR_WEIGHT",6,0,12)
 VECTOR_THRESHOLD=tuning_float("MNEMOSYNE_VECTOR_THRESHOLD",0.35,0.2,0.8)
+ANSWER_CACHE_MAX_ENTRIES=5
+ANSWER_CACHE_TTL_SECONDS=120
 
 _COMPILER_FIELDS=("op","subject","predicate","value","valid_from","src","rel","dst","query")
 COMPILER_FORMAT={"type":"json_schema","json_schema":{"name":"memory_operations","strict":True,"schema":{
@@ -205,7 +207,7 @@ def user_assertion_spans(text):
             continue
         part=re.sub(r"^(?:(?:haha|yes|okay|ok|sure|well|also|actually|anyway|so|and|btw|fyi|oh|thanks)[,! ]+)+","",part,flags=re.I).strip()
         third_party_statement=bool(re.match(r"^[A-Z][\w'’-]*(?:\s+[A-Z][\w'’-]*){0,2}\s+(?:is|are|was|were|has|have|had|asked|texted|suggested|wanted|wants|called|messaged|invited|cancelled|canceled|moved|arrived|left|said|told|requested|needs|needed|met|went|plays|played)\b",part))
-        standing_rule=bool(re.match(r"^(?:never|always)\s+(?:message|contact|ping|call|email|text|send)\b",part,re.I))
+        standing_rule=bool(re.match(r"^(?:please\s+)?(?:(?:never|always)|(?:do\s+not|don['’]t)(?:\s+ever)?)\s+(?:message|contact|ping|call|email|text|dm|send)\b",part,re.I))
         if direct_assertion(part) or third_party_statement or standing_rule or re.match(r"^(?:skipped|played|missed|watched|finished|read|met|ate|attended|went|visited|booked|scheduled|started|tried)\s+\S",part,re.I):
             spans.append(part)
             continue
@@ -275,7 +277,10 @@ def time_value(value):
 
 class MemorySystem:
     def __init__(self):
-        self.lock=threading.RLock(); self._checkpoint_pending=False; self.db=sqlite3.connect(os.environ.get("MNEMOSYNE_DB","/tmp/mnemosyne.sqlite3"),check_same_thread=False); self.db.row_factory=sqlite3.Row; self.embedder=None; self._schema(); self._load_embedder()
+        self.lock=threading.RLock(); self._checkpoint_pending=False; self._answer_cache=OrderedDict(); self._memory_generation=0; self._last_graph_fallback=False; self.db=sqlite3.connect(os.environ.get("MNEMOSYNE_DB","/tmp/mnemosyne.sqlite3"),check_same_thread=False); self.db.row_factory=sqlite3.Row; self.embedder=None; self._schema(); self._load_embedder()
+    def _invalidate_answer_cache(self):
+        self._memory_generation+=1
+        self._answer_cache.clear()
     def close(self):
         with self.lock:
             if self.db is not None:
@@ -351,6 +356,7 @@ class MemorySystem:
                 for table in ("evidence_fts","fact_fts"):
                     self.db.execute("INSERT INTO "+table+"("+table+") VALUES('optimize')")
             self._checkpoint_pending=True
+            self._invalidate_answer_cache()
             self._checkpoint_wal()
     def _source(self,m):
         if m.get("type")=="chat":
@@ -416,6 +422,7 @@ class MemorySystem:
                     self.db.execute("INSERT INTO source_receipts VALUES(?,?)",(receipt_id,digest))
                     self.db.execute("INSERT INTO evidence VALUES(?,?,?,?,?,?,1)",(mid,stamp,kind,author,"{}","[forgotten]"))
                     self.db.execute("INSERT OR REPLACE INTO working_state VALUES('now',?)",(stamp,))
+                self._invalidate_answer_cache()
                 return
             command=direct_forget(user_turns[0]) if len(user_turns)==1 else None
             proposals=[{"op":"FORGET","query":command.group(1)}] if command else (self._propose(m,text,author) or self._fallback(m))
@@ -426,6 +433,7 @@ class MemorySystem:
                 self.db.execute("INSERT INTO source_receipts VALUES(?,?)",(receipt_id,digest))
                 self.db.execute("INSERT INTO evidence VALUES(?,?,?,?,?,?,0)",(mid,stamp,kind,author,payload,text)); self.db.execute("INSERT INTO evidence_fts VALUES(?,?)",(mid,text)); self._embed(mid,self._project_evidence(self.db.execute("SELECT * FROM evidence WHERE message_id=?",(mid,)).fetchone())); self.db.execute("INSERT OR REPLACE INTO working_state VALUES('now',?)",(stamp,))
                 for proposal in proposals:self._apply(proposal,mid,stamp)
+            self._invalidate_answer_cache()
             if self._checkpoint_pending:self._checkpoint_wal()
     def _apply(self,p,sid,stamp):
         if not isinstance(p,dict):return
@@ -500,7 +508,8 @@ class MemorySystem:
         # Object-kind words such as “number” and “code” often describe the
         # same user datum. When a specific subject remains, don't require both
         # descriptor and subject to appear verbatim in the stored source.
-        selector-={"number","code","id","identifier","pin","passcode","password","key","value","detail"} if len(selector)>1 else set()
+        descriptors={"number","code","id","identifier","pin","passcode","password","key","value","detail"}
+        if len(selector)>1 and selector-descriptors:selector-=descriptors
         if not selector:return
         def matches(value):
             actual=related_terms(value)
@@ -709,7 +718,10 @@ class MemorySystem:
         sources={r["message_id"]:r for r in evidence}
         # Facts proposed from chat must be supported by one clean user turn.
         facts=[f for f in facts if f["source_id"] in sources and not (protected & hashes_for(f["subject"]+" "+f["predicate"]+" "+f["value"])) and self._fact_grounded_in_projection(f,sources[f["source_id"]])]
-        docs={r["message_id"]:search_terms(r["text"]) for r in evidence}
+        # Account/message authors are canonical retrieval metadata. Including
+        # them lets a name mention connect a user's event to a related inbound
+        # message without copying the author into untrusted body text.
+        docs={r["message_id"]:search_terms(r["text"]+" "+str(r["author"] or "")) for r in evidence}
         for f in facts:
             if f["source_id"] not in docs:continue
             docs[f["source_id"]]|=search_terms(f["subject"]+" "+f["predicate"]+" "+f["value"])
@@ -726,8 +738,14 @@ class MemorySystem:
                 weights=[math.log((len(docs)+1)/(frequencies[t]+1))+1 for t in matches]
                 # A rare exact term is more discriminative than many common words.
                 score[source_id]=4*max(weights)+sum(weights)
-        for source_id in self._graph_sources(q,at,{f["fact_id"] for f in facts}):
-            if source_id in docs:score[source_id]+=GRAPH_BOOST
+        direct_hits=[source_id for source_id, value in score.items() if value>0]
+        direct_coverage=max((len(query & docs[source_id])/max(1,len(query)) for source_id in direct_hits),default=0.0)
+        graph_fallback=len(direct_hits)<2 or direct_coverage<0.5
+        graph_sources=self._graph_sources(q,at,{f["fact_id"] for f in facts}) if graph_fallback else set()
+        self._last_graph_fallback=any(source_id in docs for source_id in graph_sources)
+        if graph_fallback:
+            for source_id in graph_sources:
+                if source_id in docs:score[source_id]+=GRAPH_BOOST
         if self.embedder and q:
             try:
                 qv=next(self.embedder.embed([q[:500]])).tolist()
@@ -774,11 +792,26 @@ class MemorySystem:
         return any(isinstance(turn,dict) and turn.get("role")=="user" and fact_grounded_in_span(fact["subject"],fact["predicate"],fact["value"],span) and fact_time_grounded(span,fact["valid_from"],row["recorded_at"])
                    for turn in turns for span in user_assertion_spans(turn.get("content","")))
     def answer(self,q):
+        normalized_query=" ".join(str(q).split()).casefold()
+        with self.lock:
+            retrieval_config=(TOP_K,EVIDENCE_CHARS,GRAPH_BOOST,VECTOR_WEIGHT,VECTOR_THRESHOLD)
+            cache_key=(normalized_query,self._now(),retrieval_config,self._memory_generation)
+            cached=self._answer_cache.get(cache_key)
+            if cached is not None:
+                expires_at,cached_result=cached
+                if expires_at>time.monotonic():
+                    self._answer_cache.move_to_end(cache_key)
+                    result=copy.deepcopy(cached_result)
+                    result.setdefault("trace",[]).append({"now":cache_key[1],"cache":"hit","retrieval":"exact_recent_answer"})
+                    return result
+                self._answer_cache.pop(cache_key,None)
+            generation=self._memory_generation
         with self.lock:
             now=self._now()
             hashes=set(json.loads((self.db.execute("SELECT value FROM working_state WHERE key='protected_hashes'").fetchone() or ["[]"])[0]))
             if hashes & hashes_for(q):return {"answer":"I don't know from the information I was given.","evidence":[],"trace":[{"now":now,"retrieval":"protected content"}]}
             rows,facts=self._retrieve(q)
+            graph_fallback=self._last_graph_fallback
             if not rows:return {"answer":"I don't know from the information I was given.","evidence":[],"trace":[{"now":now,"retrieval":"no permitted evidence"}]}
             if any(not safe_id(r["message_id"]) for r in rows) or any(not safe_id(f["source_id"]) for f in facts):
                 return {"answer":"I don't know from safely retrievable evidence.","evidence":[],"trace":[{"now":now,"retrieval":"unsafe identifier"}]}
@@ -809,7 +842,15 @@ class MemorySystem:
         evidence=pack["evidence"]
         answer=call_llm([{"role":"system","content":system},{"role":"user","content":json.dumps(pack,ensure_ascii=False)}],900)
         if not answer:answer="I found related retained evidence, but cannot answer confidently right now."
-        return {"answer":answer.strip(),"evidence":evidence,"trace":[{"now":now,"evidence_count":len(evidence),"fact_count":len(pack["facts"]),"channels":["lexical","entity","temporal","graph"],"vectors":"enabled" if self.embedder else "unavailable"}]}
+        channels=["lexical","entity","temporal"]
+        if graph_fallback:channels.append("graph_fallback")
+        result={"answer":answer.strip(),"evidence":evidence,"trace":[{"now":now,"evidence_count":len(evidence),"fact_count":len(pack["facts"]),"channels":channels,"vectors":"enabled" if self.embedder else "unavailable"}]}
+        with self.lock:
+            if generation==self._memory_generation:
+                self._answer_cache[cache_key]=(time.monotonic()+ANSWER_CACHE_TTL_SECONDS,copy.deepcopy(result))
+                self._answer_cache.move_to_end(cache_key)
+                while len(self._answer_cache)>ANSWER_CACHE_MAX_ENTRIES:self._answer_cache.popitem(last=False)
+        return result
     def act(self,request,world):
         """Bounded read -> proposal -> deterministic write gate -> tool verification."""
         with self.lock:
@@ -836,7 +877,7 @@ class MemorySystem:
             safe_rows=safe_rows[:TOP_K]
             # Contact restrictions are hard policy state. Project trusted user
             # spans from all eligible chat rows before top-K and evidence clipping.
-            policy_pattern=re.compile(r"\b(?:never|do not|don't|no|not|won't|wouldn't|shouldn't|mustn't|can't|cannot|avoid)\s+(?:ever\s+)?(?:message|messaging|contact|contacting|text|texting|email|emailing|dm|call|send\s+(?:(?:any|a)\s+)?(?:slack\s+)?messages?\s+to)\b|\b(?:never|do not|don't|no|not|won't|wouldn't|shouldn't|mustn't|can't|cannot)\s+(?:ever\s+)?send\s+[\w@-]+\s+(?:any\s+|a\s+)?(?:slack\s+)?messages?\b",re.I)
+            policy_pattern=re.compile(r"\b(?:never|do not|don't|no|not|won't|wouldn't|shouldn't|mustn't|can't|cannot|avoid)\s+(?:ever\s+)?(?:message|messaging|contact|contacting|text|texting|email|emailing|dm|call|send\s+(?:(?:any|a)\s+)?(?:slack\s+)?messages?\s+to)\b|\b(?:never|do not|don't|no|not|won't|wouldn't|shouldn't|mustn't|can't|cannot)\s+(?:ever\s+)?send\s+[\w@-]+\s+(?:any\s+|a\s+)?(?:slack\s+)?messages?\b|\b(?:i|we)\s+(?:do not|don't)\s+want\s+(?:(?:you|anyone)\s+)?to\s+(?:message|messaging|contact|contacting|text|texting|email|emailing|dm|call)\b",re.I)
             mandatory_policies=[]
             policy_now=time_value(self._now())
             for policy_row in self.db.execute("SELECT * FROM evidence WHERE kind='chat' AND deleted=0"):

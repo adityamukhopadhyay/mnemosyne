@@ -33,6 +33,63 @@ class MnemosyneTests(unittest.TestCase):
         self.assertEqual(len(historical), 1)
         self.assertIn("10:00", historical[0][1])
 
+    def test_author_identity_retrieves_related_inbound_evidence(self):
+        self.memory.add_message({"id": "m-badminton", "ts": "2026-11-02T19:50:00+05:30", "type": "chat",
+                                 "turns": [{"role": "user", "content": "Played badminton with Kavya, lost two games."}]})
+        self.memory.add_message({"id": "m-kavya-dm", "ts": "2026-11-02T20:05:00+05:30", "type": "event", "source": "inbound",
+                                 "op": "add_message", "data": {"id": "dm-1", "from": "@kavya", "to": "@user",
+                                 "text": "gg today, rematch Thursday, same court"}})
+        rows, _ = self.memory._retrieve("I'm playing badminton with Kavya tonight - tell her I'll be 15 mins late")
+        self.assertIn("m-badminton", {row["message_id"] for row in rows})
+        self.assertIn("m-kavya-dm", {row["message_id"] for row in rows})
+
+    def test_graph_retrieval_runs_only_when_direct_context_is_sparse(self):
+        self.memory.add_message(self.event("m1", "2026-11-01T09:00:00+05:30", "add_event",
+                                           {"id": "e1", "title": "Dentist appointment date confirmed"}))
+        with patch.object(self.memory,"_graph_sources",return_value=set()) as graph:
+            self.memory._retrieve("Dentist appointment date")
+            graph.assert_called_once()
+        self.memory.add_message(self.event("m2", "2026-11-01T10:00:00+05:30", "add_event",
+                                           {"id": "e2", "title": "Dentist appointment date moved"}))
+        with patch.object(self.memory,"_graph_sources",return_value=set()) as graph:
+            self.memory._retrieve("Dentist appointment date")
+            graph.assert_not_called()
+
+    def test_exact_recent_answer_cache_is_instant_and_invalidated_by_new_memory(self):
+        import memory
+        self.memory.add_message(self.event("m1", "2026-11-01T09:00:00+05:30", "add_event",
+                                           {"id": "e1", "title": "Dentist", "start": "2026-11-02T09:00:00+05:30"}))
+        with patch("memory.call_llm", return_value="Your dentist appointment is Monday at 9 AM.") as llm:
+            first = self.memory.answer("When is my dentist appointment?")
+            second = self.memory.answer("  When is my dentist appointment?  ")
+            self.assertEqual(llm.call_count, 1)
+            self.assertEqual(second["answer"], first["answer"])
+            self.assertEqual(second["trace"][-1].get("cache"), "hit")
+            key=next(iter(self.memory._answer_cache))
+            self.memory._answer_cache[key]=(memory.time.monotonic()-1,self.memory._answer_cache[key][1])
+            self.memory.answer("When is my dentist appointment?")
+            self.assertEqual(llm.call_count, 2)
+            self.memory.add_message(self.event("m2", "2026-11-01T10:00:00+05:30", "add_event",
+                                               {"id": "e2", "title": "Dentist follow-up", "start": "2026-11-03T09:00:00+05:30"}))
+            self.memory.answer("When is my dentist appointment?")
+            self.assertEqual(llm.call_count, 3)
+
+    def test_answer_cache_keeps_five_entries_and_evicts_least_recently_used(self):
+        self.memory.add_message(self.event("m1", "2026-11-01T09:00:00+05:30", "add_event",
+                                           {"id": "e1", "title": "Dentist", "start": "2026-11-02T09:00:00+05:30"}))
+        questions=[f"When is dentist appointment number {index}?" for index in range(6)]
+        with patch("memory.call_llm", return_value="Monday at 9 AM.") as llm:
+            for question in questions[:5]:self.memory.answer(question)
+            self.assertEqual(len(self.memory._answer_cache),5)
+            self.memory.answer(questions[0])  # Refresh the oldest entry.
+            self.assertEqual(len(self.memory._answer_cache),5)
+            self.memory.answer(questions[5])
+            self.assertEqual(len(self.memory._answer_cache),5)
+            keys=[key[0] for key in self.memory._answer_cache]
+            self.assertIn(questions[0].casefold(),keys)
+            self.assertNotIn(questions[1].casefold(),keys)
+            self.assertEqual(llm.call_count,6)
+
     def test_forget_removes_evidence_fts_and_dependent_fact(self):
         self.memory.add_message(self.event("m1", "2026-11-01T09:00:00+05:30", "add_event",
                                            {"id": "secret-77", "title": "SENTINEL-ORCHID", "start": "2026-11-02T09:00:00+05:30"}))
