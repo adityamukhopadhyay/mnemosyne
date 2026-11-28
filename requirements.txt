@@ -1,3 +1,2 @@
-# The starter uses only the standard library. Add what you need, e.g.:
-# sentence-transformers
-# numpy
+# Offline local-vector adapter. Apache-2.0 library; the selected BGE model is MIT.
+fastembed>=0.7,<0.8

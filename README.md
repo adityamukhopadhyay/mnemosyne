@@ -1,5 +1,35 @@
 # Tipstat Memory Hack 2026 - participant kit
 
+## Mnemosyne implementation
+
+This submission implements the supplied Mnemosyne architecture in Python behind the
+fixed `python server.py` service boundary. It uses one SQLite database for episodic
+evidence, bitemporal semantic facts, provenance/context adjacency, commitments, and
+working state. `/message` uses the required gateway model
+`deepseek/deepseek-v4.1-flash` to propose JSON compiler operations; SQLite validation
+and one transaction control every mutation. If the gateway is unavailable, only narrow,
+structural event handling and explicit user forget requests are processed safely.
+
+Answers use filtered FTS5/entity/temporal retrieval with source evidence and the same
+gateway model. Deleted sources are redacted, removed from FTS/vector projections, and
+their unsupported descendants are invalidated before any answer/action context. `/act`
+uses a bounded model proposal, live read, deterministic write gate, and tool-result
+verification; it abstains if no safe verifiable action can be formed.
+
+`fastembed` (Apache-2.0) and `BAAI/bge-small-en-v1.5` (MIT) provide optional local
+vectors. `build.sh` downloads and verifies the model cache during image build; runtime
+only enables the vector adapter when that cache marker exists, otherwise it transparently
+uses the FTS5/graph fallback. No embedding model is downloaded at runtime.
+
+Run focused regressions with:
+
+```bash
+python3 -m unittest -v tests/test_mnemosyne.py
+```
+
+The static submission checker currently also requires an exported session under
+`prompt_history/` before final submission.
+
 Build the long-term memory of a personal assistant. **What** you are building is in
 [PROBLEM.md](PROBLEM.md); the exact API is in [SPEC.md](SPEC.md); the rules and scoring are in
 [RULES.md](RULES.md). This page gets your laptop ready, step by step.
