@@ -901,6 +901,17 @@ class SafetyRegressionTests(unittest.TestCase):
         self.assertIsNotNone(old)
         self.assertIn("blue bicycle",old["text"])
         self.assertNotIn("mango",old["text"])
+        # Public answer evidence and the LLM prompt must use the filtered row,
+        # not re-project the original multi-fact source.
+        with patch.object(self.memory_module,"call_llm",return_value="stub") as model:
+            answer=self.memory.answer("What color is my bicycle?")
+        self.assertNotIn("mango",json.dumps(answer).lower())
+        answer_pack=json.loads(model.call_args.args[0][1]["content"])
+        self.assertNotIn("mango",json.dumps(answer_pack).lower())
+        # Action planning consumes the same temporally filtered evidence.
+        with patch.object(self.memory_module,"execute_action",side_effect=lambda request,world,context,*args: context):
+            action_context=self.memory.act("What color is my bicycle?",{})
+        self.assertNotIn("mango",json.dumps(action_context).lower())
 
     def test_action_context_has_bounded_dated_trusted_source_provenance(self):
         with patch.object(self.memory,"_propose",return_value=[{"op":"INSERT","subject":"user","predicate":"preference","value":"violet"}]):

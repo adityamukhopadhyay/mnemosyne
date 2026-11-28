@@ -1,0 +1,10 @@
+# Evaluation-approved extension point for bounded retrieval experiments.
+# Defaults match the production settings; privacy and trust gates are not tunable.
+services:
+  memory:
+    environment:
+      - MNEMOSYNE_TOP_K=${MNEMOSYNE_TOP_K:-6}
+      - MNEMOSYNE_EVIDENCE_CHARS=${MNEMOSYNE_EVIDENCE_CHARS:-250}
+      - MNEMOSYNE_GRAPH_BOOST=${MNEMOSYNE_GRAPH_BOOST:-1}
+      - MNEMOSYNE_VECTOR_WEIGHT=${MNEMOSYNE_VECTOR_WEIGHT:-6}
+      - MNEMOSYNE_VECTOR_THRESHOLD=${MNEMOSYNE_VECTOR_THRESHOLD:-0.35}

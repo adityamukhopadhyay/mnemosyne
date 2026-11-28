@@ -95,3 +95,25 @@ privacy, trust, temporal, retrieval, action, and budget checks.
   persona's eight mock-world actions and 65 synthetic executor tests were run.
 - Logical forget filters and re-entry tombstones are tested. Physical erasure
   from filesystem snapshots, external backups, or retained media is not claimed.
+
+## 12. Retrieval tuning and temporal evidence regression (2026-11-28)
+
+The memory audit found that `answer()` and `act()` could re-project a source
+after retrieval had removed a superseded chat span. Both now consume the
+retrieved filtered text. The action boundary also verifies each chat span
+against trusted source projection before use. Regression coverage checks the
+returned answer, its model prompt, action context, and injected untrusted rows.
+The full local suite now has 160 passing tests. The memory-audit answer runner
+was repeated on a disposable Docker service: 46 messages ACK, 38 answers marked
+REVIEW_REQUIRED for semantic review, zero FAIL/CRITICAL_FAIL. These are not
+semantic correctness passes.
+
+Retrieval knobs are bounded in `memory.py` and exposed through the permitted
+`compose.extra.yml`: `MNEMOSYNE_TOP_K` (default 6),
+`MNEMOSYNE_EVIDENCE_CHARS` (250), `MNEMOSYNE_GRAPH_BOOST` (1),
+`MNEMOSYNE_VECTOR_WEIGHT` (6), and `MNEMOSYNE_VECTOR_THRESHOLD` (0.35).
+Privacy, deletion, provenance, trust, and action-policy gates are not tunable.
+See `evaluation/parameter-tuning-2026-11-28.md` for the fixture results and
+their limits. No candidate value was promoted to a default: QA-only trials
+favored vector weight 3, while the paired full run lost action score, and the
+offline/model results varied materially across repeats.
